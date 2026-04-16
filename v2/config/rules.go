@@ -1,96 +1,187 @@
 package config
 
-// import (
-// 	"strconv"
-// 	"strings"
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
 
-// 	"github.com/sagernet/sing-box/option"
-// )
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
+	"google.golang.org/protobuf/proto"
+)
 
-// type Rule struct {
-// 	RuleSetUrl string `json:"rule-set-url"`
-// 	Domains    string `json:"domains"`
-// 	IP         string `json:"ip"`
-// 	Port       string `json:"port"`
-// 	Network    string `json:"network"`
-// 	Protocol   string `json:"protocol"`
-// 	Outbound   string `json:"outbound"`
-// }
+// loadRouteRulesFromFile reads the protobuf route rules file from the working directory.
+func loadRouteRulesFromFile() ([]*Rule, error) {
+	data, err := os.ReadFile("route_rule.proto")
+	if err != nil {
+		return nil, err
+	}
+	routeRule := &RouteRule{}
+	if err := proto.Unmarshal(data, routeRule); err != nil {
+		return nil, fmt.Errorf("failed to parse route rules: %w", err)
+	}
+	return routeRule.GetRules(), nil
+}
 
-// func (r *Rule) MakeRule() option.DefaultRule {
-// 	rule := option.DefaultRule{}
-// 	if len(r.Domains) > 0 {
-// 		rule = makeDomainRule(rule, strings.Split(r.Domains, ","))
-// 	}
-// 	if len(r.IP) > 0 {
-// 		rule = makeIpRule(rule, strings.Split(r.IP, ","))
-// 	}
-// 	if len(r.Port) > 0 {
-// 		rule = makePortRule(rule, strings.Split(r.Port, ","))
-// 	}
-// 	if len(r.Network) > 0 {
-// 		rule.Network = append(rule.Network, r.Network)
-// 	}
-// 	if len(r.Protocol) > 0 {
-// 		rule.Protocol = append(rule.Protocol, strings.Split(r.Protocol, ",")...)
-// 	}
-// 	return rule
-// }
+// routeActionForOutbound returns a sing-box RuleAction for the given protobuf Outbound.
+func routeActionForOutbound(out Outbound) option.RuleAction {
+	outbound := OutboundMainDetour
+	switch out {
+	case Outbound_direct, Outbound_direct_with_fragment:
+		outbound = OutboundDirectTag
+	case Outbound_block:
+		return option.RuleAction{
+			Action: C.RuleActionTypeReject,
+		}
+	}
+	return option.RuleAction{
+		Action: C.RuleActionTypeRoute,
+		RouteOptions: option.RouteActionOptions{
+			Outbound: outbound,
+		},
+	}
+}
 
-// func (r *Rule) MakeDNSRule() option.DefaultDNSRule {
-// 	rule := option.DefaultDNSRule{}
-// 	domains := strings.Split(r.Domains, ",")
-// 	for _, item := range domains {
-// 		if strings.HasPrefix(item, "geosite:") {
-// 			rule.Geosite = append(rule.Geosite, strings.TrimPrefix(item, "geosite:"))
-// 		} else if strings.HasPrefix(item, "full:") {
-// 			rule.Domain = append(rule.Domain, strings.ToLower(strings.TrimPrefix(item, "full:")))
-// 		} else if strings.HasPrefix(item, "domain:") {
-// 			rule.DomainSuffix = append(rule.DomainSuffix, strings.ToLower(strings.TrimPrefix(item, "domain:")))
-// 		} else if strings.HasPrefix(item, "regexp:") {
-// 			rule.DomainRegex = append(rule.DomainRegex, strings.ToLower(strings.TrimPrefix(item, "regexp:")))
-// 		} else if strings.HasPrefix(item, "keyword:") {
-// 			rule.DomainKeyword = append(rule.DomainKeyword, strings.ToLower(strings.TrimPrefix(item, "keyword:")))
-// 		}
-// 	}
-// 	return rule
-// }
+// dnsActionForOutbound returns a sing-box DNSRuleAction for the given protobuf Outbound.
+func dnsActionForOutbound(out Outbound, hopt *HiddifyOptions) option.DNSRuleAction {
+	switch out {
+	case Outbound_direct, Outbound_direct_with_fragment:
+		return option.DNSRuleAction{
+			Action: C.RuleActionTypeRoute,
+			RouteOptions: option.DNSRouteActionOptions{
+				Server:   DNSDirectTag,
+				Strategy: hopt.DirectDnsDomainStrategy,
+			},
+		}
+	case Outbound_block:
+		var rejectRCode option.DNSRCode = 3 // NXDOMAIN
+		return option.DNSRuleAction{
+			Action: C.RuleActionTypePredefined,
+			PredefinedOptions: option.DNSRouteActionPredefined{
+				Rcode: &rejectRCode,
+			},
+		}
+	default:
+		return option.DNSRuleAction{
+			Action: C.RuleActionTypeRoute,
+			RouteOptions: option.DNSRouteActionOptions{
+				Server: DNSRemoteTag,
+			},
+		}
+	}
+}
 
-// func makeDomainRule(options option.DefaultRule, list []string) option.DefaultRule {
-// 	for _, item := range list {
-// 		if strings.HasPrefix(item, "geosite:") {
-// 			options.Geosite = append(options.Geosite, strings.TrimPrefix(item, "geosite:"))
-// 		} else if strings.HasPrefix(item, "full:") {
-// 			options.Domain = append(options.Domain, strings.ToLower(strings.TrimPrefix(item, "full:")))
-// 		} else if strings.HasPrefix(item, "domain:") {
-// 			options.DomainSuffix = append(options.DomainSuffix, strings.ToLower(strings.TrimPrefix(item, "domain:")))
-// 		} else if strings.HasPrefix(item, "regexp:") {
-// 			options.DomainRegex = append(options.DomainRegex, strings.ToLower(strings.TrimPrefix(item, "regexp:")))
-// 		} else if strings.HasPrefix(item, "keyword:") {
-// 			options.DomainKeyword = append(options.DomainKeyword, strings.ToLower(strings.TrimPrefix(item, "keyword:")))
-// 		}
-// 	}
-// 	return options
-// }
+// buildRawRule populates a RawDefaultRule from a protobuf Rule.
+func buildRawRule(rule *Rule) option.RawDefaultRule {
+	raw := option.RawDefaultRule{}
 
-// func makeIpRule(options option.DefaultRule, list []string) option.DefaultRule {
-// 	for _, item := range list {
-// 		if strings.HasPrefix(item, "geoip:") {
-// 			options.GeoIP = append(options.GeoIP, strings.TrimPrefix(item, "geoip:"))
-// 		} else {
-// 			options.IPCIDR = append(options.IPCIDR, item)
-// 		}
-// 	}
-// 	return options
-// }
+	raw.Domain = rule.GetDomains()
+	raw.DomainSuffix = rule.GetDomainSuffixes()
+	raw.DomainKeyword = rule.GetDomainKeywords()
+	raw.DomainRegex = rule.GetDomainRegexes()
+	raw.IPCIDR = rule.GetIpCidrs()
+	raw.SourceIPCIDR = rule.GetSourceIpCidrs()
+	raw.PortRange = rule.GetPortRanges()
+	raw.SourcePortRange = rule.GetSourcePortRanges()
+	raw.PackageName = rule.GetPackageNames()
+	raw.ProcessName = rule.GetProcessNames()
+	raw.ProcessPath = rule.GetProcessPaths()
 
-// func makePortRule(options option.DefaultRule, list []string) option.DefaultRule {
-// 	for _, item := range list {
-// 		if strings.Contains(item, ":") {
-// 			options.PortRange = append(options.PortRange, item)
-// 		} else if i, err := strconv.Atoi(item); err == nil {
-// 			options.Port = append(options.Port, uint16(i))
-// 		}
-// 	}
-// 	return options
-// }
+	switch rule.GetNetwork() {
+	case Network_tcp:
+		raw.Network = []string{"tcp"}
+	case Network_udp:
+		raw.Network = []string{"udp"}
+	}
+
+	for _, p := range rule.GetProtocols() {
+		raw.Protocol = append(raw.Protocol, strings.ToLower(p.String()))
+	}
+
+	return raw
+}
+
+// hasDomainFields checks whether a rule has any domain-related fields.
+func hasDomainFields(rule *Rule) bool {
+	return len(rule.GetDomains()) > 0 ||
+		len(rule.GetDomainSuffixes()) > 0 ||
+		len(rule.GetDomainKeywords()) > 0 ||
+		len(rule.GetDomainRegexes()) > 0
+}
+
+// applyCustomRouteRules loads user-defined route rules and appends them to the given slices.
+func applyCustomRouteRules(routeRules *[]option.Rule, dnsRules *[]option.DefaultDNSRule, rulesets *[]option.RuleSet, hopt *HiddifyOptions) {
+	rules, err := loadRouteRulesFromFile()
+	if err != nil {
+		return
+	}
+
+	for _, rule := range rules {
+		if !rule.GetEnabled() {
+			continue
+		}
+
+		// Handle rule sets (remote URLs)
+		ruleSetTags := []string{}
+		for i, rsURL := range rule.GetRuleSets() {
+			tag := fmt.Sprintf("custom-rs-%d-%d", rule.GetListOrder(), i)
+			*rulesets = append(*rulesets, option.RuleSet{
+				Type:   C.RuleSetTypeRemote,
+				Tag:    tag,
+				Format: C.RuleSetFormatBinary,
+				RemoteOptions: option.RemoteRuleSet{
+					URL:            rsURL,
+					UpdateInterval: badoption.Duration(24 * time.Hour),
+				},
+			})
+			ruleSetTags = append(ruleSetTags, tag)
+		}
+
+		raw := buildRawRule(rule)
+		raw.RuleSet = ruleSetTags
+
+		singRule := option.DefaultRule{
+			RawDefaultRule: raw,
+			RuleAction:     routeActionForOutbound(rule.GetOutbound()),
+		}
+
+		if singRule.IsValid() {
+			*routeRules = append(*routeRules, option.Rule{
+				Type:           C.RuleTypeDefault,
+				DefaultOptions: singRule,
+			})
+		}
+
+		// DNS rules for domain-based entries
+		if hasDomainFields(rule) {
+			dnsRaw := option.RawDefaultDNSRule{
+				Domain:        rule.GetDomains(),
+				DomainSuffix:  rule.GetDomainSuffixes(),
+				DomainKeyword: rule.GetDomainKeywords(),
+				DomainRegex:   rule.GetDomainRegexes(),
+			}
+
+			dnsRule := option.DefaultDNSRule{
+				RawDefaultDNSRule: dnsRaw,
+				DNSRuleAction:    dnsActionForOutbound(rule.GetOutbound(), hopt),
+			}
+
+			if dnsRule.IsValid() {
+				*dnsRules = append(*dnsRules, dnsRule)
+			}
+		}
+
+		// DNS rules for rule sets
+		if len(ruleSetTags) > 0 {
+			rsDnsRule := option.DefaultDNSRule{
+				RawDefaultDNSRule: option.RawDefaultDNSRule{
+					RuleSet: ruleSetTags,
+				},
+				DNSRuleAction: dnsActionForOutbound(rule.GetOutbound(), hopt),
+			}
+			*dnsRules = append(*dnsRules, rsDnsRule)
+		}
+	}
+}
