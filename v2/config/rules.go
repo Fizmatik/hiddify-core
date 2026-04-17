@@ -181,7 +181,9 @@ func applyCustomRouteRules(routeRules *[]option.Rule, dnsRules *[]option.Default
 				},
 				DNSRuleAction: dnsActionForOutbound(rule.GetOutbound(), hopt),
 			}
-			*dnsRules = append(*dnsRules, rsDnsRule)
+			if rsDnsRule.IsValid() {
+				*dnsRules = append(*dnsRules, rsDnsRule)
+			}
 		}
 	}
 }
